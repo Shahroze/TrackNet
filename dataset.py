@@ -7,11 +7,8 @@ import pandas as pd
 import numpy as np
 import abc
 import sys
+from typing import Union
 
-# if "ipykernel" in sys.modules:  # executed in a jupyter notebook
-#     from tqdm.notebook import tqdm
-# else:
-#     from tqdm import tqdm
 from tqdm import tqdm
 
 from pathlib import Path
@@ -37,6 +34,16 @@ class GenericDataset(Dataset):
         self.one_output_frame = opt.one_output_frame
         self.grayscale = opt.grayscale
 
+        # NEW — maps the 'visible' column's state code (from labellingTool.py's State enum:
+        # 0=VISIBLE, 1=OCCLUDED, 2=MOTION, 3=NON_PLAY) to a loss weight multiplier.
+        # getattr with defaults keeps this working even if opt doesn't define these
+        # (e.g. when dataset.py's own __main__ test block builds a minimal opt).
+        self.visibility_weights = {
+            0: getattr(opt, 'visible_weight', 1.0),
+            1: getattr(opt, 'occluded_weight', 2.0),
+            2: getattr(opt, 'motion_weight', 2.0),
+            3: getattr(opt, 'nonplay_weight', 0.0),
+        }
 
         print('Calculating sequence starters...')
         for csv_path in tqdm(list(self.csvs_dir.glob("*.csv"))):
@@ -62,6 +69,15 @@ class GenericDataset(Dataset):
     def __len__(self):
         return sum(len(s) for s in self.sequence_starters.values())
 
+    def _weight_for(self, vis_val):
+        """NEW — look up the loss weight for a given visibility state code, defaulting
+        to a normal (visible-equivalent) weight if the value is missing or unrecognized."""
+        try:
+            vis_val = int(vis_val)
+        except (ValueError, TypeError):
+            vis_val = 0
+        return self.visibility_weights.get(vis_val, 1.0)
+
     def __getitem__(self, idx):
         rel_idx = idx
         img_name = ""
@@ -79,34 +95,43 @@ class GenericDataset(Dataset):
 
         df = pd.read_csv((self.csvs_dir / img_name).with_suffix(".csv"))
         if 'w' not in df.columns:
-            df['w'] = 50
+            df['w'] = 0.03
         if 'h' not in df.columns:
-            df['h'] = 50
+            df['h'] = 0.03
+        if 'visible' not in df.columns:
+            df['visible'] = 0  # NEW — treat unlabeled/legacy CSVs as fully visible (normal weight)
+
         if self.one_output_frame:
             df = df.loc[df['frame_num'] == rel_idx + self.sequence_length // 2].iloc[0]
             heatmaps = self.generate_heatmap_2(df["x"], df["y"], df["w"], df["h"])
-            # heatmaps = self.generate_heatmap(df["x"], df["y"], 100, 50)
-
             heatmaps = np.expand_dims(heatmaps, axis=0)
+
+            # NEW — build a matching weight map for this single output frame
+            weight_val = self._weight_for(df.get("visible", 0))
+            weights = np.full_like(heatmaps, weight_val, dtype=np.float32)
         else:
             df = df.loc[df['frame_num'].isin(range(rel_idx, rel_idx + self.sequence_length))]
             heatmaps = []
+            weights = []  # NEW
             for _, row in df.iterrows():
-                heatmaps.append(self.generate_heatmap_2(row["x"], row["y"], row["w"], row["h"]))
-                # heatmaps.append(self.generate_heatmap(row["x"], row["y"], 100, 50))
+                hm = self.generate_heatmap_2(row["x"], row["y"], row["w"], row["h"])
+                heatmaps.append(hm)
+                weight_val = self._weight_for(row.get("visible", 0))  # NEW
+                weights.append(np.full_like(hm, weight_val, dtype=np.float32))  # NEW
             heatmaps = np.stack(heatmaps, axis=0)
+            weights = np.stack(weights, axis=0)  # NEW
 
         heatmaps = torch.tensor(heatmaps, requires_grad=False, dtype=torch.float32)
+        weights = torch.tensor(weights, requires_grad=False, dtype=torch.float32)  # NEW
         images = self.get_images(img_name, int(rel_idx))
 
         if self.grayscale:
             X_grayscale = [torchvision.transforms.functional.rgb_to_grayscale(images[3*i:3*(i+1),:,:]) for i in range(self.sequence_length)]
             images = torch.cat(X_grayscale, axis=0)
 
+        return images, heatmaps, weights  # NEW — now returns weights as a third element
 
-        return images, heatmaps
-
-    def get_images(self, img_name: str | Path, rel_idx: int) -> torch.Tensor:
+    def get_images(self, img_name: Union[str, Path], rel_idx: int) -> torch.Tensor:
         """A virtual method for implementation in Images/Videos dataset classes.
 
         Implement this in a subclass to return a sequence of images in a form of a torch tensor.
@@ -124,7 +149,6 @@ class GenericDataset(Dataset):
         image[y:y + (size*2) + 1, x:x + (size*2) + 1] = g
         image = image[size:-size, size:-size]
         return image
-
 
     def generate_heatmap_2(self, center_x, center_y, width, height):
         """ Make a square gaussian kernel.
@@ -146,8 +170,6 @@ class GenericDataset(Dataset):
         image = np.exp(-4*np.log(2) * ((x-x0)**2/width**2 + (y-y0)**2/height**2))
         return image
 
-
-
     @staticmethod
     def from_dir(opt):
         """Generate a dataset of adequate type given root directory.
@@ -167,7 +189,6 @@ class GenericDataset(Dataset):
             return VideosDataset(opt)
         else:
             raise Exception(f"No '{opt.images_dir}' or '{opt.videos_dir}' folder found in dataset.")
-
 
 
 class ImagesDataset(GenericDataset):
@@ -275,30 +296,6 @@ class VideosDataset(GenericDataset):
         return ImagesDataset(self.opt)
 
 
-# def makeGaussian(image_size, size, variance, center):
-#     """_summary_
-#
-#     Args:
-#         image_size (_type_): _description_
-#         size (_type_): _description_
-#         variance (int): To have the ball as value > 0.5, variance should be ball_radius * 8
-#         center (_type_): _description_
-#
-#     Returns:
-#         _type_: _description_
-#     """
-#     x = int(center[1] * image_size[1])
-#     y = int(center[0] * image_size[0])
-#     x_grid, y_grid = np.mgrid[-size:size + 1, -size:size + 1]
-#     g = np.exp(-(x_grid**2 + y_grid**2) / float(2 * variance))
-#
-#     image = np.zeros(image_size)
-#     image = np.pad(image, size)
-#     image[y:y + (size*2) + 1, x:x + (size*2) + 1] = g
-#     image = image[size:-size, size:-size]
-#     return image
-
-
 def makeGaussian(size = (1200, 600), fwhm = (100, 50), center=(0.5, 0.5)):
     """ Make a square gaussian kernel.
 
@@ -310,7 +307,6 @@ def makeGaussian(size = (1200, 600), fwhm = (100, 50), center=(0.5, 0.5)):
     """
 
     x = np.arange(0, size[0], 1, float)
-    # y = x[:,np.newaxis]
     y = np.arange(0, size[1], 1, float)[:,np.newaxis]
 
     x0 = size[0]*center[0]
@@ -320,11 +316,6 @@ def makeGaussian(size = (1200, 600), fwhm = (100, 50), center=(0.5, 0.5)):
 
 
 if __name__ == "__main__":
-    # from matplotlib import pyplot as plt
-    # plt.imshow(makeGaussian(center=(0.1, 0.4)), interpolation='nearest', vmin=0, vmax=1)
-    # plt.show()
-    #
-    # exit(0)
     opt = argparse.Namespace()
     opt.dataset = "./example_datasets/video_dataset/"
     opt.images_dir = "images"
@@ -337,11 +328,9 @@ if __name__ == "__main__":
     opt.include_dups = True
 
     dataset = GenericDataset.from_dir(opt)
-    # dataset = dataset.to_images_dataset()
     dl = DataLoader(dataset, batch_size=2, shuffle=True)
-    for i, (x, y) in enumerate(dl):
-        print(f"{i}: ", x.shape, y.shape)
-
+    for i, (x, y, w) in enumerate(dl):  # NEW — now unpacks 3 items
+        print(f"{i}: ", x.shape, y.shape, w.shape)
 
     # generate heatmap
     x = 0.4
