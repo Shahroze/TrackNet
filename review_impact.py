@@ -19,6 +19,9 @@ Workflow
         a / d        previous / next frame      , / .  jump 10 frames
         SPACE        play / pause               r  reset marks
         c            re-do stump calibration    s  save verdict image
+        g            toggle broadcast-style graphics: white tracked path with ball
+                     dots, blue predicted path, shaded stump box, WICKETS panel
+        v            export the whole video with those graphics (<video>_review.mp4)
         q            quit
   3. Once bounce + impact are set, the video jumps to the impact frame and
      pauses, draws the line from bounce to impact, extends it to the stumps
@@ -122,6 +125,7 @@ def fit_and_project(pos, bounce, impact, stumps):
 class Reviewer:
     def __init__(self, video, positions_csv):
         cap = cv.VideoCapture(video)
+        self.fps = cap.get(cv.CAP_PROP_FPS) or 25
         self.frames = []
         while True:
             ok, f = cap.read()
@@ -132,6 +136,7 @@ class Reviewer:
         if not self.frames:
             sys.exit(f'Could not read any frames from {video}')
         self.video = video
+        self.gfx = False
         self.pos = load_positions(positions_csv)
         self.n = len(self.frames)
         self.idx = 0
@@ -189,6 +194,9 @@ class Reviewer:
                     cv.line(f, self.clicks[i - 1], p, (0, 255, 255), 2)
             return f
 
+        if self.gfx:
+            return self.draw_broadcast(self.idx)
+
         # stump box
         col = (255, 255, 0)
         if self.result:
@@ -241,6 +249,65 @@ class Reviewer:
         self.text(f, sg, (20, h - 20), (200, 200, 200), 0.6)
         return f
 
+    def draw_broadcast(self, idx):
+        f = self.frames[idx].copy()
+        h, w = f.shape[:2]
+        s = w / 772.0
+        white, blue = (255, 255, 255), (255, 90, 10)
+        r = self.result
+
+        if self.stumps:
+            a, b, c, d = self.stumps
+            ov = f.copy()
+            cv.fillPoly(ov, [np.array([a, b, d, c], np.int32)], (170, 200, 0))
+            f = cv.addWeighted(ov, 0.5, f, 0.5, 0)
+
+        if self.bounce is not None and self.impact is not None:
+            lo, hi = self.bounce, min(idx, self.impact)
+        else:
+            lo, hi = max(0, idx - 40), idx
+        pts = [(int(p[0]), int(p[1])) for fr, p in sorted(self.pos.items())
+               if lo <= fr <= hi and p[2] != 1]
+        if len(pts) > 1:
+            cv.polylines(f, [np.array(pts, np.int32)], False, white, max(2, int(5 * s)), cv.LINE_AA)
+        rad = max(3, int(6 * s))
+        for p in pts:
+            cv.circle(f, p, rad + 2, blue, -1, cv.LINE_AA)
+            cv.circle(f, p, rad, white, -1, cv.LINE_AA)
+
+        if r and idx >= self.impact:
+            pi = (int(np.polyval(r['kx'], self.impact)), int(np.polyval(r['ky'], self.impact)))
+            ph = (int(r['hit'][0]), int(r['hit'][1]))
+            cv.line(f, pi, ph, blue, max(3, int(7 * s)), cv.LINE_AA)
+            cv.circle(f, ph, max(4, int(r['r'])), white, max(1, int(2 * s)), cv.LINE_AA)
+            col = {'HITTING': (0, 0, 220), "UMPIRE'S CALL": (0, 140, 255),
+                   'MISSING': (0, 170, 0)}[r['verdict']]
+            self.panel(f, 'WICKETS', r['verdict'], col, int(30 * s), int(150 * s), s)
+        return f
+
+    @staticmethod
+    def panel(img, title, value, color, x, y, s):
+        bw, bh = int(140 * s), int(28 * s)
+        for i, (label, bg) in enumerate(((title, (50, 100, 0)), (value, color))):
+            y0 = y + i * bh
+            cv.rectangle(img, (x, y0), (x + bw, y0 + bh), bg, -1)
+            cv.rectangle(img, (x, y0), (x + bw, y0 + bh), (255, 255, 255), 1)
+            (tw, th), _ = cv.getTextSize(label, cv.FONT_HERSHEY_SIMPLEX, 0.55 * s, 2)
+            cv.putText(img, label, (x + (bw - tw) // 2, y0 + (bh + th) // 2),
+                       cv.FONT_HERSHEY_SIMPLEX, 0.55 * s, (255, 255, 255), 2, cv.LINE_AA)
+
+    def export_video(self):
+        if self.result is None:
+            print('Set bounce + impact first (y / b / i) so there is a projection to draw.')
+            return
+        h, w = self.frames[0].shape[:2]
+        out = str(Path(self.video).with_name(Path(self.video).stem + '_review.mp4'))
+        vw = cv.VideoWriter(out, cv.VideoWriter_fourcc(*'mp4v'), self.fps, (w, h))
+        for i in range(self.n):
+            vw.write(self.draw_broadcast(i))
+        vw.release()
+        print('Saved', out)
+
     @staticmethod
     def text(img, s, org, color, scale=0.8, thick=2):
         cv.putText(img, s, org, cv.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick + 3, cv.LINE_AA)
@@ -291,6 +358,10 @@ class Reviewer:
                 elif ch == 'c':
                     self.mode, self.clicks, self.stumps = 'calibrate', [], None
                     self.result = None
+                elif ch == 'g':
+                    self.gfx = not self.gfx
+                elif ch == 'v':
+                    self.export_video()
                 elif ch == 's':
                     out = str(Path(self.video).with_name(Path(self.video).stem + f'_verdict_{self.idx}.png'))
                     cv.imwrite(out, self.draw())

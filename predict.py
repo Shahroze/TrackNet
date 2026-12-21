@@ -6,6 +6,7 @@ import cv2 as cv
 import numpy as np
 from pathlib import Path
 import csv
+import smart_track as st      # whole-clip path finding (smart_track.py, same folder)
 
 
 def is_circular(original_frame, cx, cy, radius=12):
@@ -93,29 +94,6 @@ class TrajectorySmoother:
                 return None
 
         return (cx, cy)
-
-
-class StationaryFilter:
-    """Rejects detections that stay put across consecutive steps — a ball in flight
-    keeps moving, while shoes/pads/logos produce a fixed hot-spot."""
-    def __init__(self, n_steps, radius):
-        self.n_steps = n_steps
-        self.radius = radius
-        self.history = []
-
-    def update(self, raw_pos):
-        if self.n_steps <= 0:
-            return raw_pos
-        if raw_pos is None:
-            self.history = []
-            return None
-        cx, cy = raw_pos
-        recent = self.history[-(self.n_steps - 1):]
-        static = (len(recent) >= self.n_steps - 1 and
-                  all(np.hypot(cx - x, cy - y) <= self.radius for x, y in recent))
-        self.history.append((cx, cy))
-        self.history = self.history[-self.n_steps:]
-        return None if static else raw_pos
 
 
 class SimpleSmoother:
@@ -290,16 +268,16 @@ def parse_opt():
     parser.add_argument('--relative_thresh', type=float, default=0.0, help='If >0 (e.g. 0.5), threshold = this x the frame heatmap peak (never above --brightness_thresh, never below 0.02). Helps when the model is unsure on unfamiliar footage.')
     parser.add_argument('--reference_video', type=str, nargs='+', default=None, help='One or more videos where detection WORKS. Every processed video is matched to their look (brightness, contrast, colour, sharpness) before going into the model.')
     parser.add_argument('--no_match', action='store_true', help='Turn OFF the automatic look-matching to the built-in reference (working.mp4).')
-    parser.add_argument('--fit', type=str, default='auto', choices=['auto', 'stretch', 'letterbox'], help="How a video that is not ~16:9 (e.g. a portrait phone clip) is fed to the model. 'auto' pads it instead of squashing it, so the ball stays round.")
+    parser.add_argument('--fit', type=str, default='auto', choices=['auto', 'native', 'stretch', 'letterbox'], help="How a video that is not ~16:9 (e.g. a portrait phone clip) is fed to the model. 'auto' = 'native' for such videos: keep the video's own shape and scale it so the long side is 1024 px (same ball size the model was trained on, ball stays round). 'letterbox' pads instead (ball ends up smaller). 'stretch' = old behaviour, squash to --image_size.")
     parser.add_argument('--match_strength', type=float, default=1.0, help='0 = no matching, 1 = full match to the reference (default).')
     parser.add_argument('--no_sharpen', action='store_true', help='Disable the sharpness-matching step.')
     parser.add_argument('--clahe', action='store_true', help='Extra local-contrast boost (CLAHE) on the model input. Off by default; the model never saw this look in training.')
     parser.add_argument('--save_matched', type=str, default=None, help='Also write the adjusted frames the model actually sees to this video, so you can inspect them.')
-    parser.add_argument('--stride', type=int, default=1, help='Feed the model every Nth frame (use 2 for ~30 fps clips so ball motion per step matches 60 fps training). Skipped frames are interpolated.')
-    parser.add_argument('--crop', type=float, nargs=4, default=None, metavar=('X1', 'Y1', 'X2', 'Y2'), help='Region of interest as fractions of the frame (e.g. 0.2 0.1 0.8 0.9). Only this region goes to the model, which makes the ball larger.')
-    parser.add_argument('--stationary_frames', type=int, default=6, help='Reject detections that stay within --stationary_radius for this many consecutive steps (static false positives such as shoes). 0 disables.')
-    parser.add_argument('--stationary_radius', type=float, default=0.006, help='Radius for --stationary_frames, as a fraction of the longer frame side.')
+    parser.add_argument('--no_smart', action='store_true', help='Use the old frame-by-frame filters instead of the whole-clip path finder (smart_track.py).')
+    parser.add_argument('--sensitivity', type=str, default='normal', choices=['normal', 'high'], help="Smart mode: 'high' accepts weaker/shorter sightings (more marks, a few more false ones).")
+    parser.add_argument('--debug_video', type=str, default=None, help='Smart mode: also write a video showing every candidate considered, with scores.')
     opt = parser.parse_args()
+    opt.smart = not opt.no_smart
     return opt
 
 if __name__ == '__main__':
@@ -319,14 +297,6 @@ if __name__ == '__main__':
         fps = 25
     src_w = int(cap.get(cv.CAP_PROP_FRAME_WIDTH))
     src_h = int(cap.get(cv.CAP_PROP_FRAME_HEIGHT))
-
-    if opt.crop:
-        cx1, cy1 = int(opt.crop[0] * src_w), int(opt.crop[1] * src_h)
-        cx2, cy2 = int(opt.crop[2] * src_w), int(opt.crop[3] * src_h)
-    else:
-        cx1, cy1, cx2, cy2 = 0, 0, src_w, src_h
-    crop_w, crop_h = cx2 - cx1, cy2 - cy1
-    stride = max(1, opt.stride)
 
     Path(opt.save_path).parent.mkdir(parents=True, exist_ok=True)
     out, actual_save_path = open_video_writer(opt.save_path, fps, src_w, src_h)
@@ -352,39 +322,47 @@ if __name__ == '__main__':
                               dict(mean=np.zeros(3), std=np.ones(3), sharp=1.0),
                               sharpen=False, clahe=True)
     model_aspect = opt.image_size[1] / opt.image_size[0]
-    use_lb = (opt.fit == 'letterbox') or (opt.fit == 'auto' and abs(crop_w / crop_h - 16 / 9) > 0.25)
+    odd_shape = abs(src_w / src_h - 16 / 9) > 0.25
+    use_lb = (opt.fit == 'letterbox')
+    infer_size = tuple(opt.image_size)          # (height, width) fed to the network
+    if opt.fit == 'native' or (opt.fit == 'auto' and odd_shape):
+        # keep the real aspect ratio; long side = the model's trained long side (1024)
+        long_side = max(opt.image_size)
+        k = long_side / max(src_w, src_h)
+        short_side = max(32, int(round(min(src_w, src_h) * k / 32.0)) * 32)
+        infer_size = (long_side, short_side) if src_h >= src_w else (short_side, long_side)
+        print(f"Video is {src_w}x{src_h}: feeding the model at {infer_size[1]}x{infer_size[0]} (native shape, ball keeps its size and shape).")
     if use_lb:
-        cw, ch, lb_x0, lb_y0 = letterbox_geometry(crop_w, crop_h, model_aspect)
-        print(f"Model input is {crop_w}x{crop_h}: padding to {cw}x{ch} instead of stretching (ball keeps its shape).")
+        cw, ch, lb_x0, lb_y0 = letterbox_geometry(src_w, src_h, model_aspect)
+        print(f"Video is {src_w}x{src_h}: padding to {cw}x{ch} instead of stretching (ball keeps its shape).")
     print(f"Video fps: {fps:.1f}  (training clips were ~60 fps; a 30 fps clip moves the ball twice as far per frame)")
     if opt.save_matched:
         Path(opt.save_matched).parent.mkdir(parents=True, exist_ok=True)
-        matched_out, matched_path = open_video_writer(opt.save_matched, fps, crop_w, crop_h)
+        matched_out, matched_path = open_video_writer(opt.save_matched, fps, src_w, src_h)
         print(f"Writing matched (model-input) video to: {matched_path}")
 
     traj_smoother = TrajectorySmoother(opt.jump_thresh, opt.window_size, opt.curve_thresh)
     hold_smoother = SimpleSmoother(opt.max_hold_frames)
-    stationary = StationaryFilter(opt.stationary_frames, opt.stationary_radius * max(crop_w, crop_h))
 
     csv_path = opt.positions_csv or str(Path(opt.save_path).with_suffix('.csv'))
     positions = []  # rows: frame, x, y, source (0 = detected, 1 = coasted)
 
     frame_count = 0
     detections_found = 0
+    smart_scale = min(1.0, st.PROC_LONG_SIDE / float(max(src_w, src_h)))   # same as smart_track.read_video
+    tn_peaks = []        # smart mode: TrackNet heatmap peaks per frame, in analysis-resolution pixels
 
     while cap.isOpened():
-        group = []
-        for _ in range(opt.sequence_length * stride):
+        frames = []
+        for _ in range(opt.sequence_length):
             ret,frame = cap.read()
             if not ret:
                 videoEndReached = True
                 break
-            group.append(frame)
+            frames.append(frame)
 
         if videoEndReached:
             break
-
-        frames = [f[cy1:cy2, cx1:cx2] for f in group[::stride]]
 
         frames_torch = []
         model_frames = frames
@@ -401,7 +379,7 @@ if __name__ == '__main__':
             if use_lb:
                 frame = letterbox_frame(frame, cw, ch, lb_x0, lb_y0)
             frame_torch = torch.tensor(frame).permute(2, 0, 1).float().to(device) / 255
-            frame_torch = torchvision.transforms.functional.resize(frame_torch, opt.image_size)
+            frame_torch = torchvision.transforms.functional.resize(frame_torch, list(infer_size))
             frames_torch.append(frame_torch)
 
         frames_torch = torch.cat(frames_torch, dim=0).unsqueeze(0)
@@ -409,59 +387,46 @@ if __name__ == '__main__':
         pred = model(frames_torch)
         pred = pred[0,:,:,:].detach().cpu().numpy()
 
-        dets = []
         for i in range(opt.sequence_length):
             pred_frame = pred[i,:,:]
             if use_lb:
                 sx, sy = pred_frame.shape[1] / cw, pred_frame.shape[0] / ch
-                crop = pred_frame[int(round(lb_y0 * sy)):int(round((lb_y0 + crop_h) * sy)),
-                                  int(round(lb_x0 * sx)):int(round((lb_x0 + crop_w) * sx))]
+                crop = pred_frame[int(round(lb_y0 * sy)):int(round((lb_y0 + src_h) * sy)),
+                                  int(round(lb_x0 * sx)):int(round((lb_x0 + src_w) * sx))]
                 pred_frame = cv.resize(crop, (frames[i].shape[1], frames[i].shape[0]), interpolation=cv.INTER_AREA)
             else:
                 pred_frame = cv.resize(pred_frame, (frames[i].shape[1], frames[i].shape[0]), interpolation = cv.INTER_AREA)
 
             if opt.debug:
-                print(f"Frame {frame_count + i * stride}: heatmap max={pred_frame.max():.4f}, mean={pred_frame.mean():.4f}")
+                print(f"Frame {frame_count}: heatmap max={pred_frame.max():.4f}, mean={pred_frame.mean():.4f}")
 
             thr = None
             if opt.relative_thresh > 0:
                 thr = min(opt.brightness_thresh, max(0.02, opt.relative_thresh * float(pred_frame.max())))
+            if opt.smart:
+                # keep several heatmap peaks (not just the best one); the path finder decides later
+                pw, ph = max(1, int(round(src_w * smart_scale))), max(1, int(round(src_h * smart_scale)))
+                hm = cv.resize(pred_frame, (pw, ph), interpolation=cv.INTER_AREA).astype(np.float32)
+                tn_peaks.append([(float(x), float(y), float(v)) for (x, y, v) in st._nms_peaks(hm, 5, 8) if v >= 0.08])
             raw_pos = get_ball_position(pred_frame, frames[i], opt, thr)
-            raw_pos = stationary.update(raw_pos)
-            filtered_pos = traj_smoother.update(raw_pos, frame_count + i * stride)
+            filtered_pos = traj_smoother.update(raw_pos, frame_count)
             smoothed_pos, is_coasting = hold_smoother.update(filtered_pos)
-            if smoothed_pos is None:
-                dets.append(None)
-            else:
-                dets.append((smoothed_pos[0] + cx1, smoothed_pos[1] + cy1, 1 if is_coasting else 0))
 
-            if opt.visualize:
-                cv.imshow('prediction', pred_frame)
-
-        # skipped frames (stride > 1) get positions interpolated between model frames
-        for j, full_frame in enumerate(group):
-            k, r = divmod(j, stride)
-            a = dets[k]
-            b = dets[k + 1] if k + 1 < len(dets) else None
-            if r and a and b:
-                t = r / stride
-                pos = (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), 1)
-            else:
-                pos = a
-
-            if pos is not None:
+            if smoothed_pos is not None:
                 detections_found += 1
-                cx, cy = int(pos[0]), int(pos[1])
-                positions.append((frame_count, cx, cy, pos[2]))
-                color = (0, 165, 255) if pos[2] else (0, 255, 0)
-                cv.circle(full_frame, (cx, cy), 15, color, 3)
-                cv.drawMarker(full_frame, (cx, cy), (0, 0, 255), cv.MARKER_CROSS, 20, 2)
+                cx, cy = int(smoothed_pos[0]), int(smoothed_pos[1])
+                positions.append((frame_count, cx, cy, 1 if is_coasting else 0))
+                color = (0, 165, 255) if is_coasting else (0, 255, 0)
+                cv.circle(frames[i], (cx, cy), 15, color, 3)
+                cv.drawMarker(frames[i], (cx, cy), (0, 0, 255), cv.MARKER_CROSS, 20, 2)
 
-            out.write(full_frame)
+            if not opt.smart:
+                out.write(frames[i])
             frame_count += 1
 
             if opt.visualize:
-                cv.imshow('original', full_frame)
+                cv.imshow('prediction', pred_frame)
+                cv.imshow('original', frames[i])
                 cv.waitKey(opt.waitBetweenFrames)
 
         if opt.visualize and cv.waitKey(10) & 0xFF == ord('q'):
@@ -475,10 +440,25 @@ if __name__ == '__main__':
     if matched_out is not None:
         matched_out.release()
     cv.destroyAllWindows()
-    with open(csv_path, 'w', newline='') as f:
-        w = csv.writer(f)
-        w.writerow(['frame', 'x', 'y', 'source'])
-        w.writerows(positions)
-    print(f"Ball positions saved to: {csv_path}")
-    print(f"Done — {frame_count} frames written to {actual_save_path}")
-    print(f"Ball detected (including coasted) in {detections_found}/{frame_count} frames")
+    if opt.smart:
+        print("Smart mode: choosing the best ball path over the whole clip (TrackNet peaks + image analysis)...")
+        small, s_fps, s_scale, _ = st.read_video(opt.video)
+        extra = tn_peaks[:len(small)] + [[] for _ in range(max(0, len(small) - len(tn_peaks)))]
+        res, cands = st.analyse(small, s_fps, s_scale, extra=extra, sensitivity=opt.sensitivity)
+        actual_save_path, dbg_path = st.write_outputs(opt.video, fps, res, opt.save_path, csv_path,
+                                                      cands=cands, scale=s_scale, debug_out=opt.debug_video)
+        d = sum(1 for p in res if p and p[2] == 0)
+        ip = sum(1 for p in res if p and p[2] == 1)
+        print(f"Ball positions saved to: {csv_path}")
+        print(f"Done — {len(res)} frames written to {actual_save_path}")
+        print(f"Ball seen in {d} frames, bridged (hidden for a moment) in {ip}, not visible in {len(res) - d - ip}")
+        if dbg_path:
+            print(f"Debug video: {dbg_path}")
+    else:
+        with open(csv_path, 'w', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(['frame', 'x', 'y', 'source'])
+            w.writerows(positions)
+        print(f"Ball positions saved to: {csv_path}")
+        print(f"Done — {frame_count} frames written to {actual_save_path}")
+        print(f"Ball detected (including coasted) in {detections_found}/{frame_count} frames")
